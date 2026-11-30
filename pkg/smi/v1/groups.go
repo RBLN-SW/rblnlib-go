@@ -105,19 +105,9 @@ func (c *Client) RecreateGroup(ctx context.Context, addresses []string) (group G
 			err = errors.Join(system.ErrIndeterminate, err)
 		}
 	}()
-	if err := system.ValidTargets(addresses); err != nil {
+	wanted, err := groupTargets(addresses)
+	if err != nil {
 		return group, err
-	}
-	wanted := map[string]bool{}
-	for _, address := range addresses {
-		a, err := system.NormalizePCIAddress(address)
-		if err != nil {
-			return group, err
-		}
-		if wanted[a] {
-			return group, &system.Error{Kind: system.InvalidArgument, Target: a, Message: "duplicate PCI target"}
-		}
-		wanted[a] = true
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.opts.CommandTimeout)
 	defer cancel()
@@ -216,6 +206,100 @@ func (c *Client) RecreateGroup(ctx context.Context, addresses []string) (group G
 	}
 
 	return group, &system.Error{Kind: system.Indeterminate, Message: "created RSD group not found in readback"}
+}
+
+// ReleaseGroups destroys every private group holding a requested function, so
+// those functions return to the default group, and reports the destroyed IDs
+// in ascending order. Nothing to release is not an error, which makes a
+// repeated call a no-op. Destroying a group that also holds unrequested
+// functions requires ReplaceIntersectingGroups. Group 0 is never destroyed.
+// After the command it verifies that no requested function is left in a
+// private group.
+func (c *Client) ReleaseGroups(ctx context.Context, addresses []string) (released []uint32, err error) {
+	mutated := false
+	defer func() {
+		if mutated && err != nil {
+			err = errors.Join(system.ErrIndeterminate, err)
+		}
+	}()
+	wanted, err := groupTargets(addresses)
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.opts.CommandTimeout)
+	defer cancel()
+	release, err := hostlock.Acquire(ctx, c.opts.LockPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, release()) }()
+	groups, err := c.ListGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	remove := []string{}
+	for _, g := range groups {
+		if g.ID == 0 {
+			continue
+		}
+		overlaps, outside := false, false
+		for _, a := range g.PCIAddresses {
+			if wanted[a] {
+				overlaps = true
+			} else {
+				outside = true
+			}
+		}
+		if !overlaps {
+			continue
+		}
+		if outside && !c.opts.ReplaceIntersectingGroups {
+			return nil, &system.Error{Kind: system.Conflict, Message: "existing RSD group includes devices outside the request"}
+		}
+		released = append(released, g.ID)
+		remove = append(remove, strconv.FormatUint(uint64(g.ID), 10))
+	}
+	if len(released) == 0 {
+		return nil, nil
+	}
+	mutated = true
+	if err := c.mutate(ctx, "group", "-d", strings.Join(remove, ",")); err != nil {
+		return nil, err
+	}
+	groups, err = c.ListGroups(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, g := range groups {
+		if g.ID == 0 {
+			continue
+		}
+		for _, a := range g.PCIAddresses {
+			if wanted[a] {
+				return nil, &system.Error{Kind: system.Indeterminate, Target: a, Message: "function still in a private RSD group after release"}
+			}
+		}
+	}
+	return released, nil
+}
+
+// groupTargets validates and normalizes the PCI addresses of a group request.
+func groupTargets(addresses []string) (map[string]bool, error) {
+	if err := system.ValidTargets(addresses); err != nil {
+		return nil, err
+	}
+	wanted := map[string]bool{}
+	for _, address := range addresses {
+		a, err := system.NormalizePCIAddress(address)
+		if err != nil {
+			return nil, err
+		}
+		if wanted[a] {
+			return nil, &system.Error{Kind: system.InvalidArgument, Target: a, Message: "duplicate PCI target"}
+		}
+		wanted[a] = true
+	}
+	return wanted, nil
 }
 
 func (c *Client) groupSelectors(ctx context.Context, wanted map[string]bool, pciSelectors bool) ([]string, error) {

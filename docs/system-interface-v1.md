@@ -62,6 +62,12 @@ conflict if an intersecting group contains functions outside the request.
 `smi.Options.ReplaceIntersectingGroups` enables regrouping when the caller
 has established allocation ownership.
 
+`smi.Client.ReleaseGroups` returns the requested functions to the default
+group when their allocation ends. It destroys every private group that holds
+one of them, follows the same conflict rule, and verifies afterwards that none
+is left in a private group. A call with nothing to release succeeds without a
+command, so a caller can retry it.
+
 ## Telemetry
 
 Use `SampleTelemetry` for a read-only query. On SMD v1 it samples a dedicated

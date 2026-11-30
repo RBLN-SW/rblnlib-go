@@ -182,6 +182,95 @@ func TestRSDReadbackFailureAndCommandErrorNeverReplay(t *testing.T) {
 	}
 }
 
+const c3 = "0000:03:00.0"
+
+// releaseFixture serves a grouped inventory from groups (address -> group ID).
+// A destroy command records its arguments and, when apply is set, moves the
+// members of the destroyed groups to group 0; fail makes it return an error.
+func releaseFixture(t *testing.T, groups map[string]int, apply bool, fail error) (*Client, *[][]string) {
+	t.Helper()
+	c := smiFixture(t)
+	commands := [][]string{}
+	c.run = func(_ context.Context, cmd *exec.Cmd) ([]byte, error) {
+		args := cmd.Args[1:]
+		if strings.Join(args, " ") == "-g -j" {
+			entries := []string{}
+			for i, address := range []string{a, b, c3} {
+				if g, ok := groups[address]; ok {
+					entries = append(entries, payload(address, i, g, "8"))
+				}
+			}
+			return []byte(`{"devices":[` + strings.Join(entries, ",") + `]}`), nil
+		}
+		if len(args) != 3 || args[0] != "group" || args[1] != "-d" {
+			t.Fatalf("unexpected command %v", args)
+		}
+		commands = append(commands, append([]string(nil), args...))
+		if fail != nil {
+			return nil, fail
+		}
+		for _, id := range strings.Split(args[2], ",") {
+			for address, g := range groups {
+				if apply && fmt.Sprint(g) == id {
+					groups[address] = 0
+				}
+			}
+		}
+		return nil, nil
+	}
+	return c, &commands
+}
+
+// A claim's functions must leave every private group in one command, while an
+// unrelated group stays. Releasing again has nothing to do.
+func TestRSDReleaseDestroysEveryPrivateGroupHoldingTheRequest(t *testing.T) {
+	c, commands := releaseFixture(t, map[string]int{a: 1, b: 2, c3: 3}, true, nil)
+	released, err := c.ReleaseGroups(context.Background(), []string{b, a})
+	if err != nil || !reflect.DeepEqual(released, []uint32{1, 2}) || !reflect.DeepEqual(*commands, [][]string{{"group", "-d", "1,2"}}) {
+		t.Fatalf("release: %v %v %v", released, err, *commands)
+	}
+	released, err = c.ReleaseGroups(context.Background(), []string{a, b})
+	if err != nil || len(released) != 0 || len(*commands) != 1 {
+		t.Fatalf("repeated release: %v %v %v", released, err, *commands)
+	}
+}
+
+func TestRSDReleaseRefusesUnrequestedMembersUnlessReplacing(t *testing.T) {
+	c, commands := releaseFixture(t, map[string]int{a: 1, b: 1}, true, nil)
+	if _, err := c.ReleaseGroups(context.Background(), []string{a}); !errors.Is(err, system.ErrConflict) || len(*commands) != 0 {
+		t.Fatalf("default policy: %v %v", err, *commands)
+	}
+	c.opts.ReplaceIntersectingGroups = true
+	released, err := c.ReleaseGroups(context.Background(), []string{a})
+	if err != nil || !reflect.DeepEqual(released, []uint32{1}) {
+		t.Fatalf("replacing policy: %v %v", released, err)
+	}
+}
+
+// A failed command or a readback that still shows a private member is
+// indeterminate, and the command is never replayed.
+func TestRSDReleaseReportsAnUnverifiedOutcome(t *testing.T) {
+	for _, fail := range []error{context.DeadlineExceeded, nil} {
+		c, commands := releaseFixture(t, map[string]int{a: 1}, false, fail)
+		if _, err := c.ReleaseGroups(context.Background(), []string{a}); !errors.Is(err, system.ErrIndeterminate) || len(*commands) != 1 {
+			t.Fatalf("fail=%v: %v %v", fail, err, *commands)
+		}
+	}
+}
+
+func TestRSDReleaseRejectsInvalidTargetsBeforeQuerying(t *testing.T) {
+	for _, targets := range [][]string{nil, {a, a}, {"0000:0a:00.0", "0000:0A:00.0"}} {
+		c := smiFixture(t)
+		c.run = func(context.Context, *exec.Cmd) ([]byte, error) {
+			t.Fatal("must not run SMI")
+			return nil, nil
+		}
+		if _, err := c.ReleaseGroups(context.Background(), targets); !errors.Is(err, system.ErrInvalidArgument) {
+			t.Fatalf("%v: %v", targets, err)
+		}
+	}
+}
+
 func TestLegacyPCIAttributesKeepSMISpelling(t *testing.T) {
 	c := smiFixture(t)
 	c.run = func(context.Context, *exec.Cmd) ([]byte, error) {
