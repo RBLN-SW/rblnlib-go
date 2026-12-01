@@ -8,7 +8,7 @@ This library is intended for infrastructure components such as operators, device
 
 - `pkg/system/v1`: shared device, topology, state, telemetry, error and command contracts
 - `pkg/host/v1`: local PCI/sysfs discovery, legacy/accel nodes, PF/VF and IOMMU topology, binding, process usage, modules and driver rootfs operations
-- `pkg/smi/v1`: normalized SMI inventory and verified RSD group recreation
+- `pkg/smi/v1`: normalized SMI inventory and verified RSD group recreation and release
 - `pkg/smd/v1`: SMD v1/legacy queries, normalized telemetry and explicit SR-IOV control
 - `pkg/device`: normalized device inventory for the current host
 - `pkg/rblnsmi`: thin wrapper around the `rbln-smi` binary
